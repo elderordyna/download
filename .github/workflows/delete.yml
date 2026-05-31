@@ -124,7 +124,7 @@ jobs:
           # can remove the row from Archive only after confirmed deletion
           webhook_url   = os.environ.get('WEBHOOK_URL', '')
           webhook_token = os.environ.get('WEBHOOK_TOKEN', '')
-          if webhook_url and (file_ids or delete_all):
+          if webhook_url:
               try:
                   requests.post(webhook_url, json={
                       'token':  webhook_token,
