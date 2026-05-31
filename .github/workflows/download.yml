@@ -29,7 +29,7 @@ jobs:
           WEBHOOK_TOKEN:        ${{ secrets.WEBHOOK_TOKEN }}
         run: |
           python3 - << 'PYEOF'
-          import os, json, time, requests
+          import os, time, requests
           from google.oauth2.credentials import Credentials
           from google.auth.transport.requests import Request
           from googleapiclient.discovery import build
@@ -51,133 +51,72 @@ jobs:
                   print(f'Status update failed: {ex}')
 
           # ════════════════════════════════════════════════════════
-          #  SOURCE 1 — cnvmp3.com  (primary)
+          #  cnvmp3.com
           #  Returns (download_url, title, session)
           #  Session must be reused for download — CDN requires cookies.
           # ════════════════════════════════════════════════════════
-          def try_cnvmp3(video_id):
-              yt_url = f'https://www.youtube.com/watch?v={video_id}'
-              s = requests.Session()
-              s.headers.update({
-                  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                  'Referer': 'https://cnvmp3.com/v54',
-                  'Origin':  'https://cnvmp3.com',
-              })
-              s.get('https://cnvmp3.com/v54', timeout=30)
+          s = requests.Session()
+          s.headers.update({
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+              'Referer': 'https://cnvmp3.com/v54',
+              'Origin':  'https://cnvmp3.com',
+          })
 
-              r1 = s.post('https://cnvmp3.com/get_video_data.php',
-                          json={'url': yt_url, 'token': '1234'}, timeout=30)
-              r1.raise_for_status()
-              d1 = r1.json()
-              if not d1.get('success'):
-                  raise Exception(f'get_video_data failed: {d1}')
-              title = d1['title']
-
-              d2 = {}
-              for attempt in range(1, 4):
-                  update_status(f'🔗 cnvmp3: processing (attempt {attempt}/3)...')
-                  for quality in [720, 480, 360]:
-                      r2 = s.post('https://cnvmp3.com/download_video_ucep.php',
-                                  json={'url': yt_url, 'quality': quality,
-                                        'title': title, 'formatValue': 0},
-                                  timeout=120)
-                      r2.raise_for_status()
-                      d2 = r2.json()
-                      if d2.get('success'):
-                          print(f'  cnvmp3: got link at {quality}p')
-                          return d2['download_link'], title, s
-                      print(f'  cnvmp3: {quality}p failed: {d2.get("error")}')
-                  if attempt < 3:
-                      print('  Waiting 15s before retry...')
-                      time.sleep(15)
-
-              raise Exception(f'cnvmp3 all attempts failed: {d2}')
-
-          # ════════════════════════════════════════════════════════
-          #  SOURCE 2 — savenow.to / y2mate.yt  (backup)
-          #  Clean GET API — queue then poll until URL is ready.
-          #  Returns (download_url, title, None)
-          # ════════════════════════════════════════════════════════
-          def try_savenow(video_id):
-              yt_url = f'https://www.youtube.com/watch?v={video_id}'
-
-              print('  savenow: requesting download...')
-              r1 = requests.get(
-                  'https://p.savenow.to/api/v2/download',
-                  params={
-                      'format': '720',
-                      'url':    yt_url,
-                      'apikey': 'dfcb6d76f2f6a9894gjkege8a4ab232222',
-                  },
-                  timeout=30
-              )
-              r1.raise_for_status()
-              d1 = r1.json()
-              if not d1.get('success'):
-                  raise Exception(f'savenow init failed: {d1}')
-
-              progress_url = d1['progress_url']
-              title        = (d1.get('title') or
-                              d1.get('info', {}).get('title') or
-                              f'video_{video_id}')
-              print(f'  savenow: queued, polling for result...')
-
-              for i in range(60):
-                  time.sleep(5)
-                  r2 = requests.get(progress_url, timeout=30)
-                  r2.raise_for_status()
-                  d2 = r2.json()
-
-                  if not title or title.startswith('video_'):
-                      title = (d2.get('title') or
-                               d2.get('info', {}).get('title') or
-                               title)
-
-                  pct = d2.get('progress', d2.get('text', '?'))
-                  print(f'  savenow: {pct}')
-                  update_status(f'🔗 Backup source processing: {pct}')
-
-                  dl_url = d2.get('url')
-                  if dl_url:
-                      print('  savenow: ready!')
-                      return dl_url, title, None
-
-                  if d2.get('success') is False:
-                      raise Exception(f'savenow processing failed: {d2}')
-
-              raise Exception('savenow: polling timed out after 5 minutes')
-
-          # ════════════════════════════════════════════════════════
-          #  MAIN — try cnvmp3, fall back to savenow.to
-          # ════════════════════════════════════════════════════════
           update_status('⚙️ Starting download...')
 
-          download_url = None
-          title        = None
-          dl_session   = None
+          # Visit page for session cookie
+          s.get('https://cnvmp3.com/v54', timeout=30)
 
-          try:
-              download_url, title, dl_session = try_savenow(video_id)
-              update_status(f'⬇️ Downloading "{title[:35]}"...')
-          except Exception as e1:
-              print(f'cnvmp3 failed: {e1}')
-              update_status('⚠️ Primary source failed — trying backup (savenow.to)...')
-              try:
-                  download_url, title, dl_session = try_cnvmp3(video_id)
-                  update_status(f'⬇️ Downloading "{title[:35]}" (backup source)...')
-              except Exception as e2:
-                  update_status('❌ All download sources failed')
-                  raise Exception(f'All sources failed.\ncnvmp3: {e1}\nsavenow: {e2}')
+          # Get video title
+          update_status('⚙️ Getting video info...')
+          r1 = s.post('https://cnvmp3.com/get_video_data.php',
+                      json={'url': yt_url, 'token': '1234'}, timeout=30)
+          r1.raise_for_status()
+          d1 = r1.json()
+          if not d1.get('success'):
+              update_status('❌ Failed to get video info')
+              raise Exception(f'get_video_data failed: {d1}')
+          title = d1['title']
+          print(f'Title: {title}')
+
+          # Get download link — try 720p→480p→360p, retry up to 3 times
+          download_url = None
+          d2 = {}
+          for attempt in range(1, 4):
+              update_status(f'🔗 Processing "{title[:35]}"... (attempt {attempt}/3)')
+              for quality in [720, 480, 360]:
+                  print(f'  Trying {quality}p...')
+                  r2 = s.post('https://cnvmp3.com/download_video_ucep.php',
+                              json={'url': yt_url, 'quality': quality,
+                                    'title': title, 'formatValue': 0},
+                              timeout=120)
+                  r2.raise_for_status()
+                  d2 = r2.json()
+                  if d2.get('success'):
+                      download_url = d2['download_link']
+                      print(f'  Got link at {quality}p')
+                      break
+                  print(f'  {quality}p failed: {d2.get("error")}')
+              if download_url:
+                  break
+              if attempt < 3:
+                  update_status(f'⏳ Processing failed, retrying in 15s... (attempt {attempt}/3)')
+                  print('Waiting 15s...')
+                  time.sleep(15)
+
+          if not download_url:
+              update_status('❌ Download failed — cnvmp3 could not process this video')
+              raise Exception(f'All attempts failed. Last error: {d2}')
 
           # ── Download the file ────────────────────────────────────
           safe_title = "".join(c for c in title if c not in r'\/:*?"<>|').strip()
           file_name  = f'{safe_title}.mp4'
           file_path  = f'/tmp/{file_name}'
 
+          update_status(f'⬇️ Downloading "{title[:35]}"...')
           print(f'Downloading: {file_name}')
-          fetch = dl_session if dl_session else requests.Session()
 
-          with fetch.get(download_url, stream=True, timeout=600) as r:
+          with s.get(download_url, stream=True, timeout=600) as r:
               r.raise_for_status()
               total    = int(r.headers.get('content-length', 0))
               total_mb = round(total / 1e6, 1) if total else '?'
@@ -226,6 +165,7 @@ jobs:
           file_id = response['id']
           print(f'Drive file ID: {file_id}')
 
+          # Notify Apps Script — stores file ID for reliable deletion
           webhook_url   = os.environ.get('WEBHOOK_URL', '')
           webhook_token = os.environ.get('WEBHOOK_TOKEN', '')
           if webhook_url:
