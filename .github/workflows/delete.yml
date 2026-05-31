@@ -16,23 +16,33 @@ jobs:
 
       - name: Delete file(s) from Drive
         env:
+          FILE_IDS:             ${{ toJSON(github.event.client_payload.fileIds) }}
           FILE_NAMES:           ${{ toJSON(github.event.client_payload.fileNames) }}
+          DELETE_ALL:           ${{ github.event.client_payload.deleteAll }}
           GOOGLE_CLIENT_ID:     ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          WEBHOOK_URL:          ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_TOKEN:        ${{ secrets.WEBHOOK_TOKEN }}
         run: |
           python3 - << 'PYEOF'
-          import os, json
+          import os, json, requests
           from google.oauth2.credentials import Credentials
           from google.auth.transport.requests import Request
           from googleapiclient.discovery import build
 
           folder_id  = '1EuhneFQwGBJmJ2kDByEUk9Zy6fIN1ken'
-          file_names = json.loads(os.environ.get('FILE_NAMES', '[]'))
+          file_ids   = json.loads(os.environ.get('FILE_IDS',  '[]') or '[]')
+          file_names = json.loads(os.environ.get('FILE_NAMES','[]') or '[]')
+          delete_all = os.environ.get('DELETE_ALL', 'false').lower() == 'true'
 
-          if not file_names:
-              print('No files to delete.')
-              exit(0)
+          def update_status(msg):
+              url   = os.environ.get('WEBHOOK_URL', '')
+              token = os.environ.get('WEBHOOK_TOKEN', '')
+              if not url: return
+              try:
+                  requests.post(url, json={'token': token, 'status': msg}, timeout=10)
+              except: pass
 
           creds = Credentials(
               token=None,
@@ -45,32 +55,86 @@ jobs:
           creds.refresh(Request())
           drive = build('drive', 'v3', credentials=creds)
 
-          print(f'Deleting {len(file_names)} file(s)...')
+          deleted = 0
 
-          for file_name in file_names:
-              print(f'  Searching: {file_name}')
-
-              # Search in YouTube Downloads folder first
-              results = drive.files().list(
-                  q=f"name='{file_name}' and '{folder_id}' in parents and trashed=false",
-                  fields='files(id,name)'
-              ).execute()
-              files = results.get('files', [])
-
-              # Fall back to all of Drive
-              if not files:
-                  results = drive.files().list(
-                      q=f"name='{file_name}' and trashed=false",
-                      fields='files(id,name)'
+          # ── Option 1: Delete All — wipe entire folder ────────────
+          if delete_all:
+              print('Delete All: listing folder contents...')
+              page_token = None
+              while True:
+                  resp = drive.files().list(
+                      q=f"'{folder_id}' in parents and trashed=false",
+                      fields='nextPageToken, files(id,name)',
+                      pageToken=page_token
                   ).execute()
-                  files = results.get('files', [])
-
-              if not files:
-                  print(f'  Not found: {file_name}')
-              else:
-                  for f in files:
+                  for f in resp.get('files', []):
                       drive.files().delete(fileId=f['id']).execute()
                       print(f'  ✅ Deleted: {f["name"]}')
+                      deleted += 1
+                  page_token = resp.get('nextPageToken')
+                  if not page_token:
+                      break
+              update_status(f'🗑️ Deleted {deleted} file(s) from Drive')
+              print(f'Delete All complete: {deleted} files removed.')
+
+          # ── Option 2: Delete by File ID (fast, reliable) ─────────
+          elif file_ids:
+              print(f'Deleting {len(file_ids)} file(s) by ID...')
+              for file_id in file_ids:
+                  try:
+                      f = drive.files().get(fileId=file_id, fields='name').execute()
+                      drive.files().delete(fileId=file_id).execute()
+                      print(f'  ✅ Deleted: {f["name"]}')
+                      deleted += 1
+                  except Exception as e:
+                      print(f'  ⚠️ Could not delete {file_id}: {e}')
+              update_status(f'🗑️ Deleted {deleted} file(s) from Drive')
+
+          # ── Option 3: Delete by Name (fallback for old entries) ───
+          elif file_names:
+              print(f'Deleting {len(file_names)} file(s) by name...')
+              for file_name in file_names:
+                  # Escape single quotes to prevent query errors
+                  escaped = file_name.replace("\\", "\\\\").replace("'", "\\'")
+                  try:
+                      results = drive.files().list(
+                          q=f"name='{escaped}' and '{folder_id}' in parents and trashed=false",
+                          fields='files(id,name)'
+                      ).execute()
+                      files = results.get('files', [])
+                      if not files:
+                          # Try searching all of Drive
+                          results = drive.files().list(
+                              q=f"name='{escaped}' and trashed=false",
+                              fields='files(id,name)'
+                          ).execute()
+                          files = results.get('files', [])
+                      if not files:
+                          print(f'  ⚠️ Not found: {file_name}')
+                      else:
+                          for f in files:
+                              drive.files().delete(fileId=f['id']).execute()
+                              print(f'  ✅ Deleted: {f["name"]}')
+                              deleted += 1
+                  except Exception as e:
+                      print(f'  ⚠️ Error deleting {file_name}: {e}')
+              update_status(f'🗑️ Deleted {deleted} file(s) from Drive')
+
+          # Post completion event back to webhook so Apps Script
+          # can remove the row from Archive only after confirmed deletion
+          webhook_url   = os.environ.get('WEBHOOK_URL', '')
+          webhook_token = os.environ.get('WEBHOOK_TOKEN', '')
+          if webhook_url and (file_ids or delete_all):
+              try:
+                  requests.post(webhook_url, json={
+                      'token':  webhook_token,
+                      'event':  'delete_complete',
+                      'fileIds': file_ids,
+                      'deleteAll': delete_all,
+                  }, timeout=10)
+                  print('Notified Apps Script of deletion.')
+              except Exception as e:
+                  print(f'Webhook notify failed (non-fatal): {e}')
 
           print('Done!')
           PYEOF
