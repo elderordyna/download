@@ -264,7 +264,7 @@ jobs:
                   mb  = round(status.resumable_progress / 1e6, 1)
                   update_status(f'☁️ Uploading: {pct}% ({mb} / {size_mb} MB)')
 
-          file_id = uploaded['id']
+          file_id = response['id']
           print(f'Drive file ID: {file_id}')
 
           # Notify Apps Script: download complete + file ID for reliable deletion later
