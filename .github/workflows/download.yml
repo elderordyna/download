@@ -37,6 +37,7 @@ jobs:
 
           video_id  = os.environ['VIDEO_ID']
           folder_id = '1EuhneFQwGBJmJ2kDByEUk9Zy6fIN1ken'
+          yt_url    = f'https://www.youtube.com/watch?v={video_id}'
 
           # ── Status updater ───────────────────────────────────────
           def update_status(msg):
