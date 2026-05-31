@@ -120,13 +120,18 @@ jobs:
               print('  ytdown.to: detecting payload format...')
               r1 = None
               for fmt, kwargs in [
-                  ('raw_url',     {'data': yt_url}),
-                  ('json_string', {'data': json.dumps(yt_url)}),
-                  ('json_object', {'json': {'url': yt_url}}),
-                  ('form_field',  {'data': {'url': yt_url}}),
+                  ('raw_url',      {'data': yt_url}),
+                  ('json_string',  {'data': json.dumps(yt_url)}),
+                  ('field_url',    {'json': {'url':      yt_url}}),
+                  ('field_link',   {'json': {'link':     yt_url}}),
+                  ('field_video',  {'json': {'video':    yt_url}}),
+                  ('field_query',  {'json': {'q':        yt_url}}),
+                  ('form_url',     {'data': {'url':      yt_url}}),
+                  ('form_link',    {'data': {'link':     yt_url}}),
+                  ('query_param',  {'data': '', 'params': {'url': yt_url}}),
               ]:
                   resp = s.post(api_url, headers=api_hdrs, timeout=30, **kwargs)
-                  print(f'  ytdown.to: {fmt} -> {resp.status_code}: {resp.text[:300]}')
+                  print(f'  ytdown.to: {fmt} -> {resp.status_code}: {resp.text[:120]}')
                   if resp.status_code == 200:
                       r1 = resp
                       print(f'  ytdown.to: format "{fmt}" works!')
@@ -190,13 +195,13 @@ jobs:
           dl_session   = None
 
           try:
-              download_url, title, dl_session = try_ytdownto(video_id)
+              download_url, title, dl_session = try_cnvmp3(video_id)
               update_status(f'⬇️ Downloading "{title[:35]}"...')
           except Exception as e1:
               print(f'cnvmp3 failed: {e1}')
               update_status('⚠️ Primary source failed — trying backup (ytdown.to)...')
               try:
-                  download_url, title, dl_session = try_cnvmp3(video_id)
+                  download_url, title, dl_session = try_ytdownto(video_id)
                   update_status(f'⬇️ Downloading "{title[:35]}" (backup source)...')
               except Exception as e2:
                   update_status('❌ All download sources failed')
@@ -259,6 +264,25 @@ jobs:
                   mb  = round(status.resumable_progress / 1e6, 1)
                   update_status(f'☁️ Uploading: {pct}% ({mb} / {size_mb} MB)')
 
-          update_status(f'✅ Done! "{title[:40]}" saved to Drive → YouTube Downloads')
+          file_id = uploaded['id']
+          print(f'Drive file ID: {file_id}')
+
+          # Notify Apps Script: download complete + file ID for reliable deletion later
+          webhook_url   = os.environ.get('WEBHOOK_URL', '')
+          webhook_token = os.environ.get('WEBHOOK_TOKEN', '')
+          if webhook_url:
+              try:
+                  requests.post(webhook_url, json={
+                      'token':    webhook_token,
+                      'event':    'download_complete',
+                      'videoUrl': yt_url,
+                      'fileId':   file_id,
+                      'status':   f'✅ Done! "{title[:40]}" saved to Drive → YouTube Downloads',
+                  }, timeout=10)
+              except Exception as ex:
+                  print(f'Webhook notify failed (non-fatal): {ex}')
+          else:
+              update_status(f'✅ Done! "{title[:40]}" saved to Drive → YouTube Downloads')
+
           print(f'Done! "{file_name}" is in your YouTube Downloads folder.')
           PYEOF
