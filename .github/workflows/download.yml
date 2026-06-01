@@ -22,6 +22,7 @@ jobs:
       - name: Download and upload to Drive
         env:
           VIDEO_ID:             ${{ github.event.client_payload.videoId }}
+          QUALITY:              ${{ github.event.client_payload.quality }}
           GOOGLE_CLIENT_ID:     ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
@@ -79,12 +80,14 @@ jobs:
           title = d1['title']
           print(f'Title: {title}')
 
-          # Get download link — try 720p→480p→360p, retry up to 3 times
+          # Get download link — preferred quality first, then fallbacks
+          pref_quality = int(os.environ.get('QUALITY', '720') or '720')
+          quality_list = [pref_quality] + [q for q in [1080, 720, 480, 360] if q != pref_quality]
           download_url = None
           d2 = {}
           for attempt in range(1, 4):
               update_status(f'🔗 Processing "{title[:35]}"... (attempt {attempt}/3)')
-              for quality in [720, 480, 360]:
+              for quality in quality_list:
                   print(f'  Trying {quality}p...')
                   r2 = s.post('https://cnvmp3.com/download_video_ucep.php',
                               json={'url': yt_url, 'quality': quality,
