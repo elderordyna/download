@@ -15,6 +15,7 @@ jobs:
         run: |
           echo "videoId: ${{ github.event.client_payload.videoId }}"
           echo "title:   ${{ github.event.client_payload.title }}"
+          echo "format:  ${{ github.event.client_payload.format }}"
 
       - name: Install dependencies
         run: pip install requests google-api-python-client google-auth google-auth-oauthlib
@@ -23,6 +24,7 @@ jobs:
         env:
           VIDEO_ID:             ${{ github.event.client_payload.videoId }}
           QUALITY:              ${{ github.event.client_payload.quality }}
+          FORMAT:               ${{ github.event.client_payload.format }}
           GOOGLE_CLIENT_ID:     ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
@@ -31,6 +33,7 @@ jobs:
         run: |
           python3 - << 'PYEOF'
           import os, time, requests
+          from urllib.parse import quote
           from google.oauth2.credentials import Credentials
           from google.auth.transport.requests import Request
           from googleapiclient.discovery import build
@@ -39,6 +42,12 @@ jobs:
           video_id  = os.environ['VIDEO_ID']
           folder_id = '1EuhneFQwGBJmJ2kDByEUk9Zy6fIN1ken'
           yt_url    = f'https://www.youtube.com/watch?v={video_id}'
+
+          # ── MP3 vs MP4 ───────────────────────────────────────────
+          is_audio = os.environ.get('FORMAT', 'mp4') == 'mp3'
+          ext      = 'mp3' if is_audio else 'mp4'
+          mime     = 'audio/mpeg' if is_audio else 'video/mp4'
+          print(f'Format: {ext}')
 
           # ── Status updater ───────────────────────────────────────
           def update_status(msg):
@@ -51,9 +60,24 @@ jobs:
               except Exception as ex:
                   print(f'Status update failed: {ex}')
 
+          # Encode the file= part of cnvmp3 links (handles &, spaces, unicode)
+          def encode_link(link):
+              if 'file=' not in link:
+                  return link
+              prefix, path = link.split('file=', 1)
+              return prefix + 'file=' + quote(path, safe='/')
+
+          # Pull a link out of either response shape
+          def extract_link(d):
+              if not isinstance(d, dict): return None
+              if d.get('download_link'): return d['download_link']
+              data = d.get('data')
+              if isinstance(data, dict) and data.get('server_path'):
+                  return data['server_path']
+              return None
+
           # ════════════════════════════════════════════════════════
           #  cnvmp3.com
-          #  Returns (download_url, title, session)
           #  Session must be reused for download — CDN requires cookies.
           # ════════════════════════════════════════════════════════
           s = requests.Session()
@@ -63,7 +87,7 @@ jobs:
               'Origin':  'https://cnvmp3.com',
           })
 
-          update_status('⚙️ Starting download...')
+          update_status('⚙️ Starting ' + ('MP3' if is_audio else 'video') + ' download...')
 
           # Visit page for session cookie
           s.get('https://cnvmp3.com/v54', timeout=30)
@@ -80,40 +104,74 @@ jobs:
           title = d1['title']
           print(f'Title: {title}')
 
-          # Get download link — preferred quality first, then fallbacks
-          pref_quality = int(os.environ.get('QUALITY', '720') or '720')
-          quality_list = [pref_quality] + [q for q in [1080, 720, 480, 360] if q != pref_quality]
           download_url = None
           d2 = {}
-          for attempt in range(1, 4):
-              update_status(f'🔗 Processing "{title[:35]}"... (attempt {attempt}/3)')
-              for quality in quality_list:
-                  print(f'  Trying {quality}p...')
-                  r2 = s.post('https://cnvmp3.com/download_video_ucep.php',
-                              json={'url': yt_url, 'quality': quality,
-                                    'title': title, 'formatValue': 0},
-                              timeout=120)
-                  r2.raise_for_status()
-                  d2 = r2.json()
-                  if d2.get('success'):
-                      download_url = d2['download_link']
-                      print(f'  Got link at {quality}p')
+
+          # ── MP3: check cache first ───────────────────────────────
+          if is_audio:
+              try:
+                  update_status('🎵 Checking for existing MP3...')
+                  payload = {'youtube_id': video_id, 'quality': 4, 'formatValue': 1}
+                  print(f'check_database payload: {payload}')
+                  rc = s.post('https://cnvmp3.com/check_database.php',
+                              json=payload, timeout=30)
+                  dc = rc.json()
+                  print(f'check_database response: {dc}')
+                  if dc.get('success'):
+                      download_url = extract_link(dc)
+                      if download_url:
+                          print('Using cached MP3 link')
+              except Exception as ex:
+                  print(f'check_database failed (non-fatal): {ex}')
+
+          # ── Convert (video always, MP3 if not cached) ────────────
+          if not download_url:
+              pref_quality = int(os.environ.get('QUALITY', '720') or '720')
+              if is_audio:
+                  quality_list = [4]
+              else:
+                  quality_list = [pref_quality] + [q for q in [1080, 720, 480, 360] if q != pref_quality]
+
+              for attempt in range(1, 4):
+                  update_status(f'🔗 Processing "{title[:35]}"... (attempt {attempt}/3)')
+                  for quality in quality_list:
+                      print(f'  Trying quality {quality}...')
+                      payload = {'url': yt_url, 'quality': quality,
+                                 'title': title, 'formatValue': 1 if is_audio else 0}
+                      print(f'  Payload: {payload}')
+                      r2 = s.post('https://cnvmp3.com/download_video_ucep.php',
+                                  json=payload, timeout=120)
+                      r2.raise_for_status()
+                      d2 = r2.json()
+                      print(f'  Response: {d2}')
+                      if d2.get('success'):
+                          download_url = extract_link(d2)
+                          if download_url:
+                              print(f'  Got link at quality {quality}')
+                              break
+                      print(f'  quality {quality} failed: {d2.get("error")}')
+                  if download_url:
                       break
-                  print(f'  {quality}p failed: {d2.get("error")}')
-              if download_url:
-                  break
-              if attempt < 3:
-                  update_status(f'⏳ Processing failed, retrying in 15s... (attempt {attempt}/3)')
-                  print('Waiting 15s...')
-                  time.sleep(15)
+                  if attempt < 3:
+                      update_status(f'⏳ Processing failed, retrying in 15s... (attempt {attempt}/3)')
+                      print('Waiting 15s...')
+                      time.sleep(15)
 
           if not download_url:
               update_status('❌ Download failed — cnvmp3 could not process this video')
               raise Exception(f'All attempts failed. Last error: {d2}')
 
+          # Safety check: don't upload a video file named .mp3
+          if is_audio and not download_url.lower().endswith('.mp3'):
+              update_status('❌ MP3 failed — cnvmp3 returned a non-MP3 file')
+              raise Exception(f'Expected .mp3 link, got: {download_url}')
+
+          download_url = encode_link(download_url)
+          print(f'Final download URL: {download_url}')
+
           # ── Download the file ────────────────────────────────────
           safe_title = "".join(c for c in title if c not in r'\/:*?"<>|').strip()
-          file_name  = f'{safe_title}.mp4'
+          file_name  = f'{safe_title}.{ext}'
           file_path  = f'/tmp/{file_name}'
 
           update_status(f'⬇️ Downloading "{title[:35]}"...')
@@ -151,7 +209,7 @@ jobs:
           )
           creds.refresh(Request())
           drive  = build('drive', 'v3', credentials=creds)
-          media  = MediaFileUpload(file_path, mimetype='video/mp4',
+          media  = MediaFileUpload(file_path, mimetype=mime,
                                    resumable=True, chunksize=10 * 1024 * 1024)
           req    = drive.files().create(
               body={'name': file_name, 'parents': [folder_id]},
