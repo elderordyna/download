@@ -1,26 +1,54 @@
 name: YouTube → Drive
 
+# Runs entirely on GitHub's servers. No PC needed.
+# YouTube may refuse some or all requests from GitHub's servers. When that
+# happens the reason is shown in the Sheet's status bar.
+
 on:
   repository_dispatch:
     types: [download-video]
 
 jobs:
   download:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 90
+
+    env:
+      PYTHONUTF8: '1'          # lets Windows print emoji and non-English titles
+      PYTHONUNBUFFERED: '1'
 
     steps:
 
-      - name: Debug payload
+      # Installs the newest yt-dlp on every run, because YouTube changes often.
+      - name: Install or update tools
+        shell: python
         run: |
-          echo "videoId: ${{ github.event.client_payload.videoId }}"
-          echo "title:   ${{ github.event.client_payload.title }}"
-          echo "format:  ${{ github.event.client_payload.format }}"
+          import os, subprocess, sys, venv
+          from pathlib import Path
 
-      - name: Install dependencies
-        run: pip install requests google-api-python-client google-auth google-auth-oauthlib
+          if sys.version_info < (3, 10):
+              sys.exit(f'Python 3.10 or newer is needed, found {sys.version}')
+
+          env_dir = Path.home() / '.yt-drive-env'
+          bin_dir = env_dir / ('Scripts' if os.name == 'nt' else 'bin')
+          py      = bin_dir / ('python.exe' if os.name == 'nt' else 'python')
+
+          if not py.exists():
+              print('Creating environment...')
+              venv.create(env_dir, with_pip=True)
+
+          subprocess.check_call([
+              str(py), '-m', 'pip', 'install', '--quiet', '--upgrade',
+              'yt-dlp[default]', 'deno', 'imageio-ffmpeg', 'requests',
+              'google-api-python-client', 'google-auth',
+          ])
+
+          # Later steps use this environment's python
+          with open(os.environ['GITHUB_PATH'], 'a', encoding='utf-8') as f:
+              f.write(str(bin_dir) + '\n')
 
       - name: Download and upload to Drive
+        shell: python
         env:
           VIDEO_ID:             ${{ github.event.client_payload.videoId }}
           QUALITY:              ${{ github.event.client_payload.quality }}
@@ -31,217 +59,140 @@ jobs:
           WEBHOOK_URL:          ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_TOKEN:        ${{ secrets.WEBHOOK_TOKEN }}
         run: |
-          python3 - << 'PYEOF'
-          import os, time, requests
-          from urllib.parse import quote
-          from google.oauth2.credentials import Credentials
+          import os, re, sys, tempfile, time
+          from pathlib import Path
+
+          import imageio_ffmpeg
+          import requests
+          import yt_dlp
           from google.auth.transport.requests import Request
+          from google.oauth2.credentials import Credentials
           from googleapiclient.discovery import build
           from googleapiclient.http import MediaFileUpload
 
-          video_id  = os.environ['VIDEO_ID']
-          folder_id = '1EuhneFQwGBJmJ2kDByEUk9Zy6fIN1ken'
-          yt_url    = f'https://www.youtube.com/watch?v={video_id}'
+          FOLDER_ID = '1EuhneFQwGBJmJ2kDByEUk9Zy6fIN1ken'
 
-          # ── MP3 vs MP4 ───────────────────────────────────────────
-          is_audio = os.environ.get('FORMAT', 'mp4') == 'mp3'
+          video_id = os.environ.get('VIDEO_ID', '')
+          is_audio = os.environ.get('FORMAT') == 'mp3'
+          quality  = int(os.environ.get('QUALITY') or 720)
           ext      = 'mp3' if is_audio else 'mp4'
           mime     = 'audio/mpeg' if is_audio else 'video/mp4'
-          print(f'Format: {ext}')
+          yt_url   = f'https://www.youtube.com/watch?v={video_id}'
 
-          # ── Status updater ───────────────────────────────────────
+          # Must match the URL format the Sheet stores in the Archive tab,
+          # otherwise the Drive file ID is never saved against the row.
+          sheet_url = f'https://youtu.be/{video_id}'
+
+          # ── Messages back to the Sheet ───────────────────────────
+          def post_webhook(**data):
+              url = os.environ.get('WEBHOOK_URL', '')
+              if not url:
+                  return
+              try:
+                  requests.post(url, timeout=10,
+                                json={'token': os.environ.get('WEBHOOK_TOKEN', ''), **data})
+              except Exception as ex:
+                  print(f'Webhook failed (non-fatal): {type(ex).__name__}')
+
           def update_status(msg):
-              url   = os.environ.get('WEBHOOK_URL', '')
-              token = os.environ.get('WEBHOOK_TOKEN', '')
-              if not url: return
-              try:
-                  requests.post(url, json={'token': token, 'status': msg}, timeout=10)
-                  print(f'[status] {msg}')
-              except Exception as ex:
-                  print(f'Status update failed: {ex}')
+              print(f'[status] {msg}')
+              post_webhook(status=msg)
 
-          # Encode the file= part of cnvmp3 links (handles &, spaces, unicode)
-          def encode_link(link):
-              if 'file=' not in link:
-                  return link
-              prefix, path = link.split('file=', 1)
-              return prefix + 'file=' + quote(path, safe='/')
+          # ── Download ─────────────────────────────────────────────
+          last_update = time.monotonic()
 
-          # Pull a link out of either response shape
-          def extract_link(d):
-              if not isinstance(d, dict): return None
-              if d.get('download_link'): return d['download_link']
-              data = d.get('data')
-              if isinstance(data, dict) and data.get('server_path'):
-                  return data['server_path']
-              return None
+          def on_progress(d):
+              global last_update
+              if d['status'] != 'downloading' or time.monotonic() - last_update < 15:
+                  return
+              last_update = time.monotonic()
+              done  = d.get('downloaded_bytes') or 0
+              total = d.get('total_bytes') or d.get('total_bytes_estimate')
+              size  = f'{done / 1e6:.0f} / {total / 1e6:.0f} MB' if total else f'{done / 1e6:.0f} MB'
+              update_status(f'⬇️ Downloading: {size}')
 
-          # ════════════════════════════════════════════════════════
-          #  cnvmp3.com
-          #  Session must be reused for download — CDN requires cookies.
-          # ════════════════════════════════════════════════════════
-          s = requests.Session()
-          s.headers.update({
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-              'Referer': 'https://cnvmp3.com/v54',
-              'Origin':  'https://cnvmp3.com',
-          })
-
-          update_status('⚙️ Starting ' + ('MP3' if is_audio else 'video') + ' download...')
-
-          # Visit page for session cookie
-          s.get('https://cnvmp3.com/v54', timeout=30)
-
-          # Get video title
-          update_status('⚙️ Getting video info...')
-          r1 = s.post('https://cnvmp3.com/get_video_data.php',
-                      json={'url': yt_url, 'token': '1234'}, timeout=30)
-          r1.raise_for_status()
-          d1 = r1.json()
-          if not d1.get('success'):
-              update_status('❌ Failed to get video info')
-              raise Exception(f'get_video_data failed: {d1}')
-          title = d1['title']
-          print(f'Title: {title}')
-
-          download_url = None
-          d2 = {}
-
-          # ── MP3: check cache first ───────────────────────────────
-          if is_audio:
-              try:
-                  update_status('🎵 Checking for existing MP3...')
-                  payload = {'youtube_id': video_id, 'quality': 4, 'formatValue': 1}
-                  print(f'check_database payload: {payload}')
-                  rc = s.post('https://cnvmp3.com/check_database.php',
-                              json=payload, timeout=30)
-                  dc = rc.json()
-                  print(f'check_database response: {dc}')
-                  if dc.get('success'):
-                      download_url = extract_link(dc)
-                      if download_url:
-                          print('Using cached MP3 link')
-              except Exception as ex:
-                  print(f'check_database failed (non-fatal): {ex}')
-
-          # ── Convert (video always, MP3 if not cached) ────────────
-          if not download_url:
-              pref_quality = int(os.environ.get('QUALITY', '720') or '720')
+          def download(work_dir):
+              opts = {
+                  'outtmpl':         str(Path(work_dir) / 'media.%(ext)s'),
+                  'ffmpeg_location': imageio_ffmpeg.get_ffmpeg_exe(),
+                  'progress_hooks':  [on_progress],
+                  'noprogress':      True,
+                  'noplaylist':      True,
+                  'retries':         5,
+              }
               if is_audio:
-                  quality_list = [4]
+                  opts['format'] = 'ba/b'
+                  opts['postprocessors'] = [
+                      {'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': '192'},
+                      {'key': 'FFmpegMetadata'},
+                  ]
               else:
-                  quality_list = [pref_quality] + [q for q in [1080, 720, 480, 360] if q != pref_quality]
+                  # Best video up to the chosen quality. H.264 + AAC is
+                  # preferred because it plays on phones and in Drive.
+                  opts['format'] = 'bv*+ba/b'
+                  opts['format_sort'] = [f'res:{quality}', 'vcodec:h264', 'acodec:aac']
+                  opts['merge_output_format'] = 'mp4'
+                  opts['postprocessors'] = [{'key': 'FFmpegVideoRemuxer', 'preferedformat': 'mp4'}]
 
-              for attempt in range(1, 4):
-                  update_status(f'🔗 Processing "{title[:35]}"... (attempt {attempt}/3)')
-                  for quality in quality_list:
-                      print(f'  Trying quality {quality}...')
-                      payload = {'url': yt_url, 'quality': quality,
-                                 'title': title, 'formatValue': 1 if is_audio else 0}
-                      print(f'  Payload: {payload}')
-                      r2 = s.post('https://cnvmp3.com/download_video_ucep.php',
-                                  json=payload, timeout=120)
-                      r2.raise_for_status()
-                      d2 = r2.json()
-                      print(f'  Response: {d2}')
-                      if d2.get('success'):
-                          download_url = extract_link(d2)
-                          if download_url:
-                              print(f'  Got link at quality {quality}')
-                              break
-                      print(f'  quality {quality} failed: {d2.get("error")}')
-                  if download_url:
-                      break
-                  if attempt < 3:
-                      update_status(f'⏳ Processing failed, retrying in 15s... (attempt {attempt}/3)')
-                      print('Waiting 15s...')
-                      time.sleep(15)
+              with yt_dlp.YoutubeDL(opts) as ydl:
+                  info = ydl.extract_info(yt_url, download=True)
 
-          if not download_url:
-              update_status('❌ Download failed — cnvmp3 could not process this video')
-              raise Exception(f'All attempts failed. Last error: {d2}')
+              path = Path(work_dir) / f'media.{ext}'
+              if not path.exists():
+                  raise RuntimeError(f'No .{ext} file was produced')
+              return info.get('title') or video_id, path
 
-          # Safety check: don't upload a video file named .mp3
-          if is_audio and not download_url.lower().endswith('.mp3'):
-              update_status('❌ MP3 failed — cnvmp3 returned a non-MP3 file')
-              raise Exception(f'Expected .mp3 link, got: {download_url}')
-
-          download_url = encode_link(download_url)
-          print(f'Final download URL: {download_url}')
-
-          # ── Download the file ────────────────────────────────────
-          safe_title = "".join(c for c in title if c not in r'\/:*?"<>|').strip()
-          file_name  = f'{safe_title}.{ext}'
-          file_path  = f'/tmp/{file_name}'
-
-          update_status(f'⬇️ Downloading "{title[:35]}"...')
-          print(f'Downloading: {file_name}')
-
-          with s.get(download_url, stream=True, timeout=600) as r:
-              r.raise_for_status()
-              total    = int(r.headers.get('content-length', 0))
-              total_mb = round(total / 1e6, 1) if total else '?'
-              with open(file_path, 'wb') as f:
-                  downloaded  = 0
-                  last_update = 0
-                  for chunk in r.iter_content(chunk_size=10 * 1024 * 1024):
-                      f.write(chunk)
-                      downloaded += len(chunk)
-                      mb = round(downloaded / 1e6, 1)
-                      if mb - last_update >= 50:
-                          update_status(f'⬇️ Downloading: {mb} / {total_mb} MB')
-                          last_update = mb
-
-          size_mb = round(os.path.getsize(file_path) / 1e6, 1)
-          print(f'Download complete: {file_name} ({size_mb} MB)')
-
-          # ── Upload to Google Drive ───────────────────────────────
-          update_status(f'☁️ Uploading to Drive ({size_mb} MB)...')
-          print('Uploading to Drive...')
-
-          creds = Credentials(
-              token=None,
-              refresh_token=os.environ['GOOGLE_REFRESH_TOKEN'],
-              token_uri='https://oauth2.googleapis.com/token',
-              client_id=os.environ['GOOGLE_CLIENT_ID'],
-              client_secret=os.environ['GOOGLE_CLIENT_SECRET'],
-              scopes=['https://www.googleapis.com/auth/drive']
-          )
-          creds.refresh(Request())
-          drive  = build('drive', 'v3', credentials=creds)
-          media  = MediaFileUpload(file_path, mimetype=mime,
-                                   resumable=True, chunksize=10 * 1024 * 1024)
-          req    = drive.files().create(
-              body={'name': file_name, 'parents': [folder_id]},
-              media_body=media, fields='id,name'
-          )
-          response = None
-          while response is None:
-              status, response = req.next_chunk()
-              if status:
-                  pct = int(status.progress() * 100)
-                  mb  = round(status.resumable_progress / 1e6, 1)
-                  update_status(f'☁️ Uploading: {pct}% ({mb} / {size_mb} MB)')
-
-          file_id = response['id']
-          print(f'Drive file ID: {file_id}')
-
-          # Notify Apps Script — stores file ID for reliable deletion
-          webhook_url   = os.environ.get('WEBHOOK_URL', '')
-          webhook_token = os.environ.get('WEBHOOK_TOKEN', '')
-          if webhook_url:
+          # ── Upload ───────────────────────────────────────────────
+          def upload(path, file_name):
+              creds = Credentials(
+                  token=None,
+                  refresh_token=os.environ['GOOGLE_REFRESH_TOKEN'],
+                  token_uri='https://oauth2.googleapis.com/token',
+                  client_id=os.environ['GOOGLE_CLIENT_ID'],
+                  client_secret=os.environ['GOOGLE_CLIENT_SECRET'],
+                  scopes=['https://www.googleapis.com/auth/drive'],
+              )
+              creds.refresh(Request())
+              drive = build('drive', 'v3', credentials=creds)
+              media = MediaFileUpload(str(path), mimetype=mime,
+                                      resumable=True, chunksize=10 * 1024 * 1024)
               try:
-                  requests.post(webhook_url, json={
-                      'token':    webhook_token,
-                      'event':    'download_complete',
-                      'videoUrl': yt_url,
-                      'fileId':   file_id,
-                      'status':   f'✅ Done! "{title[:40]}" saved to Drive → YouTube Downloads',
-                  }, timeout=10)
-              except Exception as ex:
-                  print(f'Webhook notify failed (non-fatal): {ex}')
-          else:
-              update_status(f'✅ Done! "{title[:40]}" saved to Drive → YouTube Downloads')
+                  req = drive.files().create(
+                      body={'name': file_name, 'parents': [FOLDER_ID]},
+                      media_body=media, fields='id,name')
+                  response, last = None, time.monotonic()
+                  while response is None:
+                      status, response = req.next_chunk(num_retries=3)
+                      if status and time.monotonic() - last >= 15:
+                          last = time.monotonic()
+                          update_status(f'☁️ Uploading: {int(status.progress() * 100)}%')
+                  return response['id']
+              finally:
+                  media.stream().close()   # Windows can't delete a file that is still open
 
-          print(f'Done! "{file_name}" is in your YouTube Downloads folder.')
-          PYEOF
+          # ── Main ─────────────────────────────────────────────────
+          stage = 'Download'
+          try:
+              if not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+                  raise ValueError(f'Invalid video ID: {video_id!r}')
+
+              update_status(f'⚙️ Starting {"MP3" if is_audio else "video"} download...')
+              with tempfile.TemporaryDirectory(dir=os.environ.get('RUNNER_TEMP'),
+                                               ignore_cleanup_errors=True) as work_dir:
+                  title, path = download(work_dir)
+                  size_mb = path.stat().st_size / 1e6
+
+                  stage = 'Drive upload'
+                  safe_title = re.sub(r'[\\/:*?"<>|]', '', title).strip() or video_id
+                  update_status(f'☁️ Uploading "{title[:35]}" to Drive ({size_mb:.1f} MB)...')
+                  file_id = upload(path, f'{safe_title}.{ext}')
+
+              print(f'Drive file ID: {file_id}')
+              post_webhook(event='download_complete', videoUrl=sheet_url, fileId=file_id,
+                           status=f'✅ Done! "{title[:40]}" saved to Drive → YouTube Downloads')
+              print('Done!')
+
+          except Exception as ex:
+              reason = re.sub(r'\x1b\[[0-9;]*m', '', str(ex)).replace('ERROR: ', '')
+              update_status(f'❌ {stage} failed: {reason[:150]}')
+              raise
